@@ -86,6 +86,7 @@ final class AppModel {
     var previousError: String?
     private var latestElements: [ScreenReader.Element] = []
     var autoAnswer: (() -> AskAnswer)?
+    private var cli: DriverChild?
     private var observers: [NSObjectProtocol] = []
     private var activeTask = ""
 
@@ -234,6 +235,9 @@ final class AppModel {
         resumeAsk(.stop)
         executor.releaseAll()
         monitor.yieldsEnabled = false
+        if let cli {
+            Driver.stop(cli)
+        }
         switch phase {
         case .idle, .ended:
             break
@@ -333,7 +337,7 @@ final class AppModel {
         monitor.yieldsEnabled = false
         await overlay.hide()
         emptyWork()
-        cleanupGrokSessions()
+        await finishGrokCleanup()
         if case .ended(_, let message) = phase {
             log(.end, text: message, actions: [])
         }
@@ -400,6 +404,19 @@ final class AppModel {
                 response = try await requestTurn()
             } catch is CancellationError {
                 throw CancellationError()
+            } catch DriverError.parseFailure {
+                failures += 1
+                let reason = "응답을 해석하지 못했습니다."
+                previousError = reason
+                log(.error, text: reason, actions: [])
+                if failures >= 3 {
+                    phase = .ended(ok: false, message: "\(driver.rawValue) 응답을 해석하지 못했습니다.")
+                    return
+                }
+                continue
+            } catch DriverError.failed(let message) {
+                phase = .ended(ok: false, message: message)
+                return
             } catch {
                 phase = .ended(ok: false, message: "\(driver.rawValue) CLI를 찾을 수 없습니다.")
                 return
@@ -439,15 +456,27 @@ final class AppModel {
         phase = .ended(ok: false, message: "40턴 안에 끝내지 못했습니다.")
     }
 
-    private struct MissingCLI: Error {}
-
     private func requestTurn() async throws -> String {
-        switch driver {
-        case .mock:
+        if driver == .mock {
             return try await mock.respond()
-        case .grok, .claude, .codex:
-            throw MissingCLI()
         }
+        let child = DriverChild()
+        cli = child
+        defer { cli = nil }
+        let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        let turn = Prompt.turn(
+            task: activeTask,
+            screen: screenBox(),
+            frontmost: app,
+            cursor: overlay.specPoint,
+            blocked: blockedBox(),
+            driver: driver,
+            screenshotPath: workURL.appending(path: "screen.jpg").path,
+            elements: latestElements,
+            history: historyLines,
+            previousError: previousError
+        )
+        return try await Driver.execute(driver, child: child, work: workURL, turn: turn, system: Prompt.system)
     }
 
     private enum ActResult {
@@ -801,6 +830,13 @@ final class AppModel {
 
     private func cleanupGrokSessions() {
         guard cleansGrokSessions else { return }
+        let path = workURL.path
+        Task { await Driver.removeGrokSessions(workPath: path) }
+    }
+
+    private func finishGrokCleanup() async {
+        guard cleansGrokSessions else { return }
+        await Driver.removeGrokSessions(workPath: workURL.path)
     }
 
     private func installStops() {
