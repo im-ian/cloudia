@@ -84,6 +84,7 @@ final class AppModel {
     var performed: [Action] = []
     var historyLines: [String] = []
     var previousError: String?
+    private var latestElements: [ScreenReader.Element] = []
     var autoAnswer: (() -> AskAnswer)?
     private var observers: [NSObjectProtocol] = []
     private var activeTask = ""
@@ -381,6 +382,19 @@ final class AppModel {
             monitor.beginCaptureWatch()
             phase = .thinking
             overlay.setDimmed(true)
+            if driver != .mock {
+                do {
+                    try await captureTurn()
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    refreshPermissions()
+                    notice = Permissions.screenDenied(host: hostName)
+                    showsPermissions = true
+                    phase = .ended(ok: false, message: notice)
+                    return
+                }
+            }
             let response: String
             do {
                 response = try await requestTurn()
@@ -534,7 +548,7 @@ final class AppModel {
             switch answer {
             case .allow:
                 let again = target(for: action)
-                guard again.label == current.label, again.appID == current.appID else { return .skipToNextTurn }
+                guard again.labels == current.labels, again.appID == current.appID else { return .skipToNextTurn }
                 return .perform
             case .deny:
                 historyLines.append("user denied: \(description)")
@@ -559,7 +573,7 @@ final class AppModel {
             switch answer {
             case .allow:
                 let again = target(for: then)
-                guard again.label == current.label, again.appID == current.appID else { return .next }
+                guard again.labels == current.labels, again.appID == current.appID else { return .next }
                 do {
                     try await runOne(then)
                     done.append(then)
@@ -642,38 +656,79 @@ final class AppModel {
         if executor.yielded { throw InputHalt.yielded }
     }
 
+    private func captureTurn() async throws {
+        guard let screen = NSScreen.screens.first else { throw ScreenReader.Failure.noDisplay }
+        let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        let capture = ScreenReader.Capture(
+            displayID: number?.uint32Value ?? CGMainDisplayID(),
+            width: Int(screen.frame.width.rounded()),
+            height: Int(screen.frame.height.rounded()),
+            excludingPID: ProcessInfo.processInfo.processIdentifier
+        )
+        try await ScreenReader.writeJPEG(capture, to: workURL.appending(path: "screen.jpg"))
+        try Task.checkCancellation()
+        latestElements = ScreenReader.elements(ownPID: capture.excludingPID)
+    }
+
     private func target(for action: Action) -> ActionTarget {
         let app = NSWorkspace.shared.frontmostApplication
         var role: String?
-        var label: String?
-        if let point = point(of: action), let hit = mock.hit(point) {
-            role = hit.role
-            label = hit.label.isEmpty ? nil : hit.label
+        var labels: [String] = []
+        if let point = point(of: action) {
+            if let hit = mock.hit(point) {
+                role = hit.role
+                if !hit.label.isEmpty { labels = [hit.label] }
+            } else if Permissions.accessibilityGranted() {
+                let hit = ScreenReader.hit(at: point, ownPID: ProcessInfo.processInfo.processIdentifier)
+                role = hit.role
+                labels = hit.labels
+            }
         }
-        return ActionTarget(role: role, label: label, appName: app?.localizedName, appID: app?.bundleIdentifier)
+        return ActionTarget(role: role, labels: labels, appName: app?.localizedName, appID: app?.bundleIdentifier)
     }
 
     private func verdict(for action: Action, target: ActionTarget) -> SafetyVerdict {
+        let pid = ProcessInfo.processInfo.processIdentifier
         let secure = IsSecureEventInputEnabled()
-        let primary = SafetyGuard.verdict(
-            action: action,
-            label: target.label,
-            appID: target.appID,
-            isSecure: secure,
-            labelIsDragDestination: false
-        )
-        guard case .drag(_, _, let toX, let toY) = action else { return primary }
-        let destination = mock.hit(CGPoint(x: toX, y: toY))?.label
-        let dragged = SafetyGuard.verdict(
-            action: action,
-            label: destination,
-            appID: target.appID,
-            isSecure: false,
-            labelIsDragDestination: true
-        )
-        if dragged == .blockSecure || primary == .blockSecure { return .blockSecure }
-        if dragged == .confirm || primary == .confirm { return .confirm }
+            || (Permissions.accessibilityGranted() && ScreenReader.focusedIsSecure(ownPID: pid))
+        let result = combined(action: action, labels: target.labels, appID: target.appID, isSecure: secure, drag: false)
+        guard case .drag(_, _, let toX, let toY) = action else { return result }
+        let destination = destinationLabels(at: CGPoint(x: toX, y: toY))
+        let dragged = combined(action: action, labels: destination, appID: target.appID, isSecure: false, drag: true)
+        if dragged == .blockSecure || result == .blockSecure { return .blockSecure }
+        if dragged == .confirm || result == .confirm { return .confirm }
         return .allow
+    }
+
+    private func combined(
+        action: Action,
+        labels: [String],
+        appID: String?,
+        isSecure: Bool,
+        drag: Bool
+    ) -> SafetyVerdict {
+        let values: [String?] = labels.isEmpty ? [nil] : labels
+        var result = SafetyVerdict.allow
+        for label in values {
+            let verdict = SafetyGuard.verdict(
+                action: action,
+                label: label,
+                appID: appID,
+                isSecure: isSecure,
+                labelIsDragDestination: drag
+            )
+            if verdict == .blockSecure { return .blockSecure }
+            if verdict == .confirm { result = .confirm }
+        }
+        return result
+    }
+
+    private func destinationLabels(at point: CGPoint) -> [String] {
+        if let hit = mock.hit(point) {
+            return hit.label.isEmpty ? [] : [hit.label]
+        }
+        guard Permissions.accessibilityGranted() else { return [] }
+        return ScreenReader.hit(at: point, ownPID: ProcessInfo.processInfo.processIdentifier).labels
     }
 
     private func point(of action: Action) -> CGPoint? {
@@ -782,7 +837,9 @@ final class AppModel {
 
 private struct ActionTarget {
     var role: String?
-    var label: String?
+    var labels: [String]
     var appName: String?
     var appID: String?
+
+    var label: String? { labels.first }
 }
