@@ -9,11 +9,11 @@ enum InputHalt: Error {
 final class InputExecutor {
     static let marker: Int64 = 0x434C4F55 // CLOU
 
-    let postsEvents: Bool
+    var postsEvents: Bool
     let overlay: CursorOverlay
     weak var monitor: UserInputMonitor?
     private let source: CGEventSource?
-    private var yielded = false
+    private(set) var yielded = false
     private var mouseDown = false
     private var savedPointer: CGPoint?
 

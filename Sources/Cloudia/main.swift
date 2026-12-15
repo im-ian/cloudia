@@ -5,10 +5,10 @@ struct CloudiaMain {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let panel = BotPanel(model: AppModel())
-        let cursor = CursorOverlay()
+        let model = AppModel()
+        let panel = BotPanel(model: model)
         panel.orderFrontRegardless()
-        _ = cursor
+        model.prepareLaunch()
         app.run()
     }
 }

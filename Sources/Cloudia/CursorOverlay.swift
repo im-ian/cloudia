@@ -56,7 +56,7 @@ final class CursorOverlay {
         let distance = hypot(spec.x - specPoint.x, spec.y - specPoint.y)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let duration = reduced ? 0 : min(max(distance / 1800, 0.15), 0.6)
-        guard duration > 0, isVisible else {
+        guard duration > 0, isVisible, presentsWindow else {
             place(spec, animated: false)
             return
         }
@@ -132,7 +132,8 @@ final class CursorOverlay {
 
     func hide() async {
         removeNotes()
-        guard isVisible else {
+        guard isVisible, presentsWindow else {
+            isVisible = false
             window.orderOut(nil)
             return
         }

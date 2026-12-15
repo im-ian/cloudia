@@ -42,6 +42,16 @@ final class BotPanel: NSPanel {
             self?.applyMetrics()
         })
         applyMetrics()
+        model.attach(self)
+    }
+
+    func releaseKeyWindow() {
+        orderOut(nil)
+        orderFrontRegardless()
+    }
+
+    func acceptKeyWindow() {
+        makeKey()
     }
 
     override var canBecomeKey: Bool { model.allowsKey }
@@ -251,7 +261,7 @@ struct BotPanelView: View {
     private var runningBody: some View {
         HStack(spacing: 8) {
             CloudiaMark().frame(width: 28, height: 28)
-            Text(model.sayLine)
+            Text(model.notice.isEmpty ? model.sayLine : model.notice)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(model.statusLine)

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Observation
 
 enum Driver: String, CaseIterable, Identifiable, Sendable {
@@ -69,6 +70,23 @@ final class AppModel {
     static let privacyNotice = "화면 이미지는 Cloudia가 저장하거나 올리지 않습니다. 다만 선택한 CLI(grok, claude, codex)는 답을 얻으려고 이미지를 각 회사 서버로 보냅니다."
 
     private let defaults: UserDefaults
+    let overlay: CursorOverlay
+    let executor: InputExecutor
+    let monitor: UserInputMonitor
+    let mock: MockDriver
+    let workURL: URL
+    let taskLog: TaskLog
+    let presentsUI: Bool
+    let cleansGrokSessions: Bool
+    var postsEvents: Bool
+    weak var panel: BotPanel?
+    var loopTask: Task<Void, Never>?
+    var performed: [Action] = []
+    var historyLines: [String] = []
+    var previousError: String?
+    var autoAnswer: (() -> AskAnswer)?
+    private var observers: [NSObjectProtocol] = []
+    private var activeTask = ""
 
     var phase: Phase = .idle
     var driver: Driver {
@@ -93,8 +111,29 @@ final class AppModel {
 
     private var askContinuation: CheckedContinuation<AskAnswer, Never>?
 
-    init(defaults: UserDefaults = .standard) {
+    init(
+        defaults: UserDefaults = .standard,
+        workURL: URL? = nil,
+        logURL: URL? = nil,
+        presentsUI: Bool = true,
+        postsEvents: Bool = true,
+        cleansGrokSessions: Bool = true
+    ) {
         self.defaults = defaults
+        let overlay = CursorOverlay()
+        overlay.presentsWindow = presentsUI
+        self.overlay = overlay
+        let executor = InputExecutor(postsEvents: postsEvents, overlay: overlay)
+        self.executor = executor
+        let monitor = UserInputMonitor()
+        self.monitor = monitor
+        executor.monitor = monitor
+        self.mock = MockDriver(presentsWindow: presentsUI)
+        self.workURL = workURL ?? Self.liveWorkURL()
+        self.taskLog = TaskLog(fileURL: logURL ?? TaskLog.live().fileURL)
+        self.presentsUI = presentsUI
+        self.postsEvents = postsEvents
+        self.cleansGrokSessions = cleansGrokSessions
         let storedDriver = defaults.string(forKey: "driver") ?? Driver.claude.rawValue
         driver = Driver(rawValue: storedDriver) ?? .claude
         let storedAnchor = defaults.string(forKey: "panelAnchor") ?? PanelAnchor.topCenter.rawValue
@@ -104,6 +143,8 @@ final class AppModel {
         hostName = voice.hostName
         voiceAvailable = voice.enabled
         refreshPermissions()
+        monitor.onYield = { [weak self] in self?.noteUserYield() }
+        monitor.onStop = { [weak self] in self?.stop() }
     }
 
     var canStart: Bool {
@@ -180,17 +221,45 @@ final class AppModel {
     }
 
     func start() {
-        guard canStart else { return }
+        guard canStart, loopTask == nil else { return }
+        let text = taskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 4000 else { return }
+        loopTask = Task { [weak self] in
+            await self?.run(text)
+        }
     }
 
     func stop() {
         resumeAsk(.stop)
+        executor.releaseAll()
+        monitor.yieldsEnabled = false
         switch phase {
         case .idle, .ended:
             break
         default:
             phase = .ended(ok: false, message: "중지됨")
         }
+        loopTask?.cancel()
+    }
+
+    func attach(_ panel: BotPanel) {
+        self.panel = panel
+    }
+
+    func prepareLaunch() {
+        try? taskLog.trimIfNeeded()
+        emptyWork()
+        cleanupGrokSessions()
+        installStops()
+        if presentsUI {
+            monitor.start()
+        }
+    }
+
+    func shutdown() {
+        stop()
+        emptyWork()
+        cleanupGrokSessions()
     }
 
     func newTask() {
@@ -247,4 +316,473 @@ final class AppModel {
         askContinuation = nil
         continuation?.resume(returning: answer)
     }
+
+    private func run(_ task: String) async {
+        do {
+            try await execute(task)
+        } catch is CancellationError {
+            if case .ended = phase {} else {
+                phase = .ended(ok: false, message: "중지됨")
+            }
+        } catch {
+            if case .ended = phase {} else {
+                phase = .ended(ok: false, message: "중지됨")
+            }
+        }
+        monitor.yieldsEnabled = false
+        await overlay.hide()
+        emptyWork()
+        cleanupGrokSessions()
+        if case .ended(_, let message) = phase {
+            log(.end, text: message, actions: [])
+        }
+        loopTask = nil
+    }
+
+    private func execute(_ task: String) async throws {
+        activeTask = task
+        performed = []
+        historyLines = []
+        previousError = nil
+        mock.resetScript()
+        executor.resetYield()
+        if driver != .mock {
+            refreshPermissions()
+            if !screenGranted || !accessibilityGranted {
+                showsPermissions = true
+                expanded = true
+                notice = screenGranted
+                    ? Permissions.accessibilityDenied(host: hostName)
+                    : Permissions.screenDenied(host: hostName)
+                phase = .idle
+                return
+            }
+        }
+        if driver == .mock, !accessibilityGranted {
+            executor.postsEvents = false
+            notice = "입력 권한 없음: 표시만 합니다"
+        } else {
+            executor.postsEvents = postsEvents
+        }
+        draft = ""
+        expanded = true
+        showsPermissions = false
+        allowsKey = false
+        panel?.releaseKeyWindow()
+        phase = .thinking
+        prepareWork()
+        log(.start, text: task, actions: [])
+        var turn = 0
+        var failures = 0
+        while turn < 40 {
+            try Task.checkCancellation()
+            turn += 1
+            executor.resetYield()
+            monitor.beginCaptureWatch()
+            phase = .thinking
+            overlay.setDimmed(true)
+            let response: String
+            do {
+                response = try await requestTurn()
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                phase = .ended(ok: false, message: "\(driver.rawValue) CLI를 찾을 수 없습니다.")
+                return
+            }
+            try Task.checkCancellation()
+            if monitor.discreteAfterCapture {
+                try await waitUntilQuiet(1.5)
+                continue
+            }
+            let context = ValidationContext(screen: screenBox(), blocked: blockedBox())
+            switch parseTurn(from: response, context: context) {
+            case .failure(let reason):
+                failures += 1
+                previousError = reason
+                log(.error, text: reason, actions: [])
+                if failures >= 3 {
+                    phase = .ended(ok: false, message: "\(driver.rawValue) 응답을 해석하지 못했습니다.")
+                    return
+                }
+            case .success(let parsed):
+                failures = 0
+                previousError = nil
+                sayLine = parsed.say
+                try await waitUntilQuiet(1.5)
+                try Task.checkCancellation()
+                if monitor.discreteAfterCapture {
+                    continue
+                }
+                switch try await act(parsed, turn: turn) {
+                case .next:
+                    break
+                case .stop:
+                    return
+                }
+            }
+        }
+        phase = .ended(ok: false, message: "40턴 안에 끝내지 못했습니다.")
+    }
+
+    private struct MissingCLI: Error {}
+
+    private func requestTurn() async throws -> String {
+        switch driver {
+        case .mock:
+            return try await mock.respond()
+        case .grok, .claude, .codex:
+            throw MissingCLI()
+        }
+    }
+
+    private enum ActResult {
+        case next
+        case stop
+    }
+
+    private func act(_ parsed: Turn, turn: Int) async throws -> ActResult {
+        phase = .acting
+        overlay.setDimmed(false)
+        monitor.yieldsEnabled = true
+        var done: [Action] = []
+        for (index, action) in parsed.actions.enumerated() {
+            try Task.checkCancellation()
+            if executor.yielded {
+                try await yieldAndWait()
+                return .next
+            }
+            switch action {
+            case .ask(let text, let then):
+                monitor.yieldsEnabled = false
+                let result = try await resolveAsk(text: text, then: then, done: &done)
+                if historyLines.last != "user took control; remaining actions dropped" {
+                    historyLines.append(historyLine(turn: turn, say: parsed.say, actions: done))
+                }
+                log(.turn, text: parsed.say, actions: done)
+                if result == .stop { return .stop }
+                return .next
+            case .done(let text):
+                monitor.yieldsEnabled = false
+                historyLines.append(historyLine(turn: turn, say: parsed.say, actions: done))
+                log(.turn, text: parsed.say, actions: done)
+                phase = .ended(ok: true, message: text)
+                return .stop
+            case .fail(let text):
+                monitor.yieldsEnabled = false
+                historyLines.append(historyLine(turn: turn, say: parsed.say, actions: done))
+                log(.turn, text: parsed.say, actions: done)
+                phase = .ended(ok: false, message: text)
+                return .stop
+            default:
+                break
+            }
+            switch try await approve(action) {
+            case .perform:
+                do {
+                    try await runOne(action)
+                    done.append(action)
+                } catch InputHalt.yielded {
+                    try await yieldAndWait()
+                    log(.turn, text: parsed.say, actions: done)
+                    return .next
+                }
+            case .skipToNextTurn:
+                monitor.yieldsEnabled = false
+                return .next
+            case .stop:
+                return .stop
+            }
+            if index + 1 < parsed.actions.count {
+                try await pause(0.12)
+            }
+        }
+        monitor.yieldsEnabled = false
+        overlay.setDimmed(true)
+        historyLines.append(historyLine(turn: turn, say: parsed.say, actions: done))
+        log(.turn, text: parsed.say, actions: done)
+        phase = .thinking
+        return .next
+    }
+
+    private enum Approval {
+        case perform
+        case skipToNextTurn
+        case stop
+    }
+
+    private func approve(_ action: Action) async throws -> Approval {
+        let current = target(for: action)
+        switch verdict(for: action, target: current) {
+        case .allow:
+            return .perform
+        case .blockSecure:
+            let answer = try await ask(AskRequest(
+                question: SafetyGuard.securePrompt,
+                detail: "",
+                kind: .secure
+            ), action: action)
+            if answer == .stop { return .stop }
+            return .skipToNextTurn
+        case .confirm:
+            let description = action.describe(role: current.role, label: current.label, app: current.appName)
+            let answer = try await ask(AskRequest(
+                question: description,
+                detail: description,
+                kind: .decision(action: action, description: description)
+            ), action: action)
+            switch answer {
+            case .allow:
+                let again = target(for: action)
+                guard again.label == current.label, again.appID == current.appID else { return .skipToNextTurn }
+                return .perform
+            case .deny:
+                historyLines.append("user denied: \(description)")
+                return .skipToNextTurn
+            case .stop:
+                return .stop
+            case .reply, .secureContinue:
+                return .skipToNextTurn
+            }
+        }
+    }
+
+    private func resolveAsk(text: String, then: Action?, done: inout [Action]) async throws -> ActResult {
+        if let then {
+            let current = target(for: then)
+            let description = then.describe(role: current.role, label: current.label, app: current.appName)
+            let answer = try await ask(AskRequest(
+                question: text,
+                detail: description,
+                kind: .decision(action: then, description: description)
+            ), action: then)
+            switch answer {
+            case .allow:
+                let again = target(for: then)
+                guard again.label == current.label, again.appID == current.appID else { return .next }
+                do {
+                    try await runOne(then)
+                    done.append(then)
+                } catch InputHalt.yielded {
+                    try await yieldAndWait()
+                }
+            case .deny:
+                historyLines.append("user denied: \(description)")
+            case .stop:
+                return .stop
+            case .reply, .secureContinue:
+                break
+            }
+            return .next
+        }
+        allowsKey = true
+        panel?.acceptKeyWindow()
+        let answer = try await ask(AskRequest(question: text, detail: "", kind: .reply), action: nil)
+        allowsKey = false
+        panel?.releaseKeyWindow()
+        if case .reply(let reply) = answer {
+            historyLines.append("USER REPLY: \(reply)")
+        }
+        if answer == .stop { return .stop }
+        return .next
+    }
+
+    private func ask(_ request: AskRequest, action: Action?) async throws -> AskAnswer {
+        phase = .asking(request)
+        log(.ask, text: request.question, actions: action.map { [$0] } ?? [])
+        let answer: AskAnswer
+        if let autoAnswer {
+            answer = autoAnswer()
+        } else {
+            answer = await waitForAsk()
+        }
+        try Task.checkCancellation()
+        if answer == .stop {
+            phase = .ended(ok: false, message: "중지됨")
+            return .stop
+        }
+        log(.answer, text: answerLog(answer), actions: [])
+        phase = .thinking
+        return answer
+    }
+
+    private func runOne(_ action: Action) async throws {
+        try await executor.perform(action, from: cursorOrigin())
+        performed.append(action)
+    }
+
+    private func yieldAndWait() async throws {
+        historyLines.append("user took control; remaining actions dropped")
+        phase = .yielded
+        monitor.yieldsEnabled = false
+        try await waitUntilQuiet(1.5)
+        phase = .thinking
+    }
+
+    private func noteUserYield() {
+        guard monitor.yieldsEnabled else { return }
+        executor.yield()
+        phase = .yielded
+        monitor.yieldsEnabled = false
+    }
+
+    private func waitUntilQuiet(_ seconds: Double) async throws {
+        while true {
+            try Task.checkCancellation()
+            let elapsed = Date().timeIntervalSince(monitor.lastInput)
+            if elapsed >= seconds { return }
+            let slice = min(0.1, seconds - elapsed)
+            try await Task.sleep(for: .seconds(slice))
+        }
+    }
+
+    private func pause(_ seconds: Double) async throws {
+        try await Task.sleep(for: .seconds(seconds))
+        try Task.checkCancellation()
+        if executor.yielded { throw InputHalt.yielded }
+    }
+
+    private func target(for action: Action) -> ActionTarget {
+        let app = NSWorkspace.shared.frontmostApplication
+        var role: String?
+        var label: String?
+        if let point = point(of: action), let hit = mock.hit(point) {
+            role = hit.role
+            label = hit.label.isEmpty ? nil : hit.label
+        }
+        return ActionTarget(role: role, label: label, appName: app?.localizedName, appID: app?.bundleIdentifier)
+    }
+
+    private func verdict(for action: Action, target: ActionTarget) -> SafetyVerdict {
+        let secure = IsSecureEventInputEnabled()
+        let primary = SafetyGuard.verdict(
+            action: action,
+            label: target.label,
+            appID: target.appID,
+            isSecure: secure,
+            labelIsDragDestination: false
+        )
+        guard case .drag(_, _, let toX, let toY) = action else { return primary }
+        let destination = mock.hit(CGPoint(x: toX, y: toY))?.label
+        let dragged = SafetyGuard.verdict(
+            action: action,
+            label: destination,
+            appID: target.appID,
+            isSecure: false,
+            labelIsDragDestination: true
+        )
+        if dragged == .blockSecure || primary == .blockSecure { return .blockSecure }
+        if dragged == .confirm || primary == .confirm { return .confirm }
+        return .allow
+    }
+
+    private func point(of action: Action) -> CGPoint? {
+        switch action {
+        case .move(let x, let y), .click(let x, let y), .doubleClick(let x, let y), .rightClick(let x, let y),
+             .drag(let x, let y, _, _), .scroll(let x, let y, _, _), .overlay(_, let x, let y, _, _):
+            CGPoint(x: x, y: y)
+        default:
+            nil
+        }
+    }
+
+    private func cursorOrigin() -> CGPoint {
+        if let panel {
+            let box = panel.blockedBox()
+            return CGPoint(x: box.x + 22, y: box.y + box.height / 2)
+        }
+        return CGPoint(x: screenBox().width / 2, y: 30)
+    }
+
+    private func screenBox() -> ValidationBox {
+        let size = NSScreen.screens.first?.frame.size ?? CGSize(width: 1512, height: 982)
+        return ValidationBox(x: 0, y: 0, width: Double(size.width), height: Double(size.height))
+    }
+
+    private func blockedBox() -> ValidationBox {
+        panel?.blockedBox() ?? ValidationBox(x: 0, y: 0, width: 0, height: 0)
+    }
+
+    private func historyLine(turn: Int, say: String, actions: [Action]) -> String {
+        let did = actions.map { $0.historyText() }.joined(separator: ", ")
+        return "T\(turn) say: \(say) | did: \(did) | result: ok"
+    }
+
+    private func answerLog(_ answer: AskAnswer) -> String {
+        switch answer {
+        case .allow: "허용"
+        case .deny: "거절"
+        case .reply(let text): text
+        case .secureContinue: SafetyGuard.secureContinue
+        case .stop: "중지됨"
+        }
+    }
+
+    private func log(_ event: TaskLog.Event, text: String, actions: [Action]) {
+        try? taskLog.append(TaskLog.Entry(
+            task: activeTask,
+            driver: driver.rawValue,
+            event: event,
+            text: text,
+            actions: actions
+        ))
+    }
+
+    private func prepareWork() {
+        do {
+            try FileManager.default.createDirectory(at: workURL, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workURL.path)
+        } catch {}
+        emptyWork()
+    }
+
+    private func emptyWork() {
+        let manager = FileManager.default
+        guard let items = try? manager.contentsOfDirectory(at: workURL, includingPropertiesForKeys: nil) else { return }
+        for item in items {
+            try? manager.removeItem(at: item)
+        }
+    }
+
+    private func cleanupGrokSessions() {
+        guard cleansGrokSessions else { return }
+    }
+
+    private func installStops() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        let names = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ]
+        for name in names {
+            let token = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.stop()
+                }
+            }
+            observers.append(token)
+        }
+        let quit = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.shutdown()
+            }
+        }
+        observers.append(quit)
+    }
+
+    private static func liveWorkURL() -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appending(path: "Cloudia/work")
+    }
+}
+
+private struct ActionTarget {
+    var role: String?
+    var label: String?
+    var appName: String?
+    var appID: String?
 }
