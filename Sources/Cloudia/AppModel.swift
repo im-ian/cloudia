@@ -74,6 +74,7 @@ final class AppModel {
     let executor: InputExecutor
     let monitor: UserInputMonitor
     let mock: MockDriver
+    let voiceInput = VoiceInput()
     let workURL: URL
     let taskLog: TaskLog
     let presentsUI: Bool
@@ -147,6 +148,30 @@ final class AppModel {
         refreshPermissions()
         monitor.onYield = { [weak self] in self?.noteUserYield() }
         monitor.onStop = { [weak self] in self?.stop() }
+        voiceInput.onText = { [weak self] text in
+            self?.draft = text
+        }
+        voiceInput.onDenied = { [weak self] in
+            guard let self else { return }
+            self.notice = Permissions.microphoneDenied
+            if case .listening = self.phase {
+                self.phase = .idle
+            }
+        }
+    }
+
+    func voiceDown() {
+        guard voiceAvailable else { return }
+        guard canStart else { return }
+        phase = .listening
+        voiceInput.begin(currentDraft: draft)
+    }
+
+    func voiceUp() {
+        voiceInput.end()
+        if case .listening = phase {
+            phase = .idle
+        }
     }
 
     var canStart: Bool {
@@ -312,7 +337,7 @@ final class AppModel {
     private var inputExtra: Double {
         var extra = 0.0
         if showsIntro { extra += 86 }
-        if !voiceAvailable { extra += 36 }
+        if !voiceAvailable || !notice.isEmpty { extra += 36 }
         return extra
     }
 

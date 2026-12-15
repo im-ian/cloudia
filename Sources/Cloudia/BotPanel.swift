@@ -231,9 +231,14 @@ struct BotPanelView: View {
                 Button(action: {}) {
                     Image(systemName: "mic.fill")
                 }
-                .disabled(true)
-                .foregroundStyle(.white.opacity(0.45))
-                .help(model.voiceNotice)
+                .disabled(!model.voiceAvailable)
+                .foregroundStyle(model.phase == .listening ? Color.red : Color.white.opacity(model.voiceAvailable ? 0.92 : 0.45))
+                .help(model.notice.isEmpty ? model.voiceNotice : model.notice)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in model.voiceDown() }
+                        .onEnded { _ in model.voiceUp() }
+                )
                 Picker("드라이버", selection: $model.driver) {
                     ForEach(Driver.allCases) { driver in
                         Text(driver.rawValue).tag(driver)
@@ -249,6 +254,11 @@ struct BotPanelView: View {
             }
             if !model.voiceAvailable {
                 Text(model.voiceNotice)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(2)
+            } else if !model.notice.isEmpty {
+                Text(model.notice)
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(2)
