@@ -19,7 +19,9 @@ struct AgentLoopTests {
         model.start()
         await model.loopTask?.value
         #expect(sawAsk)
-        #expect(model.phase == .ended(ok: true, message: "시험이 끝났습니다."))
+        #expect(model.phase == .idle)
+        #expect(model.notice == "시험이 끝났습니다.")
+        #expect(model.expanded)
         #expect(sendClicks(model) == 1)
     }
 
@@ -31,7 +33,8 @@ struct AgentLoopTests {
         model.driver = .mock
         model.start()
         await model.loopTask?.value
-        #expect(model.phase == .ended(ok: true, message: "시험이 끝났습니다."))
+        #expect(model.phase == .idle)
+        #expect(model.notice == "시험이 끝났습니다.")
         #expect(sendClicks(model) == 0)
     }
 

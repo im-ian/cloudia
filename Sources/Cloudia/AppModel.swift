@@ -95,6 +95,9 @@ final class AppModel {
     var driver: Driver {
         didSet { defaults.set(driver.rawValue, forKey: "driver") }
     }
+    var autoApprove: Bool {
+        didSet { defaults.set(autoApprove, forKey: "autoApprove") }
+    }
     var anchor: PanelAnchor {
         didSet { defaults.set(anchor.rawValue, forKey: "panelAnchor") }
     }
@@ -139,6 +142,7 @@ final class AppModel {
         self.cleansGrokSessions = cleansGrokSessions
         let storedDriver = defaults.string(forKey: "driver") ?? Driver.claude.rawValue
         driver = Driver(rawValue: storedDriver) ?? .claude
+        autoApprove = defaults.bool(forKey: "autoApprove")
         let storedAnchor = defaults.string(forKey: "panelAnchor") ?? PanelAnchor.topCenter.rawValue
         anchor = PanelAnchor(rawValue: storedAnchor) ?? .topCenter
         showsIntro = !defaults.bool(forKey: "didShowIntro")
@@ -228,6 +232,30 @@ final class AppModel {
         expanded = true
         allowsKey = true
         refreshPermissions()
+        panel?.acceptKeyWindow()
+    }
+
+    func collapse() {
+        expanded = false
+        allowsKey = false
+        panel?.releaseKeyWindow()
+    }
+
+    func togglePanel() {
+        if expanded {
+            if case .asking = phase {
+                panel?.acceptKeyWindow()
+                return
+            }
+            collapse()
+        } else {
+            expand()
+        }
+    }
+
+    func focusComposer() {
+        guard allowsKey else { return }
+        panel?.acceptKeyWindow()
     }
 
     func refreshPermissions() {
@@ -243,6 +271,7 @@ final class AppModel {
     func submitDraft() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 4000, canStart else { return }
+        notice = ""
         taskText = text
         start()
     }
@@ -301,6 +330,7 @@ final class AppModel {
         draft = ""
         expanded = true
         allowsKey = true
+        panel?.acceptKeyWindow()
     }
 
     func allow() { resumeAsk(.allow) }
@@ -360,13 +390,29 @@ final class AppModel {
             }
         }
         monitor.yieldsEnabled = false
+        mock.dismiss()
+        executor.restoreUserCursor()
         await overlay.hide()
         emptyWork()
         await finishGrokCleanup()
-        if case .ended(_, let message) = phase {
-            log(.end, text: message, actions: [])
-        }
         loopTask = nil
+        if case .ended(let ok, let message) = phase {
+            log(.end, text: message, actions: [])
+            if ok {
+                openPrompt(keeping: message)
+            }
+        }
+    }
+
+    private func openPrompt(keeping message: String) {
+        phase = .idle
+        sayLine = ""
+        taskText = ""
+        draft = ""
+        notice = message
+        expanded = true
+        allowsKey = true
+        panel?.acceptKeyWindow()
     }
 
     private func execute(_ task: String) async throws {
@@ -394,6 +440,9 @@ final class AppModel {
         } else {
             executor.postsEvents = postsEvents
         }
+        if driver == .mock {
+            mock.present()
+        }
         draft = ""
         expanded = true
         showsPermissions = false
@@ -402,8 +451,15 @@ final class AppModel {
         phase = .thinking
         prepareWork()
         log(.start, text: task, actions: [])
+        if driver != .mock, let local = await localTurn(for: task) {
+            sayLine = local.say
+            if case .stop = try await act(local, turn: 0) {
+                return
+            }
+        }
         var turn = 0
         var failures = 0
+        var staleRetries = 0
         while turn < 40 {
             try Task.checkCancellation()
             turn += 1
@@ -447,7 +503,8 @@ final class AppModel {
                 return
             }
             try Task.checkCancellation()
-            if monitor.discreteAfterCapture {
+            if monitor.discreteAfterCapture, staleRetries < 2 {
+                staleRetries += 1
                 try await waitUntilQuiet(1.5)
                 continue
             }
@@ -467,9 +524,11 @@ final class AppModel {
                 sayLine = parsed.say
                 try await waitUntilQuiet(1.5)
                 try Task.checkCancellation()
-                if monitor.discreteAfterCapture {
+                if monitor.discreteAfterCapture, staleRetries < 2 {
+                    staleRetries += 1
                     continue
                 }
+                staleRetries = 0
                 switch try await act(parsed, turn: turn) {
                 case .next:
                     break
@@ -479,6 +538,30 @@ final class AppModel {
             }
         }
         phase = .ended(ok: false, message: "40턴 안에 끝내지 못했습니다.")
+    }
+
+    private func localTurn(for task: String) async -> Turn? {
+        guard let intent = LocalStep.intent(of: task) else { return nil }
+        switch intent {
+        case .launch(let name):
+            guard await LocalStep.openApp(name) else { return nil }
+            let message = "\(name) 앱을 열었어요."
+            return Turn(say: message, actions: [.done(text: message)])
+        case .click(let label):
+            latestElements = ScreenReader.elements(ownPID: ProcessInfo.processInfo.processIdentifier)
+            guard let point = LocalStep.clickPoint(label: label, elements: latestElements, blocked: blockedBox()) else {
+                return nil
+            }
+            let message = "\(label) 버튼을 눌렀어요."
+            return Turn(
+                say: "\(label) 버튼을 누를게요.",
+                actions: [.click(x: point.x, y: point.y), .done(text: message)]
+            )
+        case .type(let text):
+            return Turn(say: "입력할게요.", actions: [.type(text: text), .done(text: "입력했어요.")])
+        case .key(let combo):
+            return Turn(say: "\(combo)를 누를게요.", actions: [.key(combo: combo), .done(text: "\(combo)를 눌렀어요.")])
+        }
     }
 
     private func requestTurn() async throws -> String {
@@ -592,6 +675,8 @@ final class AppModel {
             ), action: action)
             if answer == .stop { return .stop }
             return .skipToNextTurn
+        case .confirm where autoApprove:
+            return .perform
         case .confirm:
             let description = action.describe(role: current.role, label: current.label, app: current.appName)
             let answer = try await ask(AskRequest(
@@ -616,6 +701,15 @@ final class AppModel {
     }
 
     private func resolveAsk(text: String, then: Action?, done: inout [Action]) async throws -> ActResult {
+        if let then, autoApprove {
+            do {
+                try await runOne(then)
+                done.append(then)
+            } catch InputHalt.yielded {
+                try await yieldAndWait()
+            }
+            return .next
+        }
         if let then {
             let current = target(for: then)
             let description = then.describe(role: current.role, label: current.label, app: current.appName)
@@ -656,6 +750,10 @@ final class AppModel {
     }
 
     private func ask(_ request: AskRequest, action: Action?) async throws -> AskAnswer {
+        // 카드가 떠 있는 동안 사용자 마우스 이동은 양보가 아니라 허용 버튼을 누르러 가는 것이다.
+        let hadYields = monitor.yieldsEnabled
+        monitor.yieldsEnabled = false
+        executor.resetYield()
         phase = .asking(request)
         log(.ask, text: request.question, actions: action.map { [$0] } ?? [])
         let answer: AskAnswer
@@ -664,6 +762,7 @@ final class AppModel {
         } else {
             answer = await waitForAsk()
         }
+        monitor.yieldsEnabled = hadYields
         try Task.checkCancellation()
         if answer == .stop {
             phase = .ended(ok: false, message: "중지됨")
@@ -683,20 +782,24 @@ final class AppModel {
         historyLines.append("user took control; remaining actions dropped")
         phase = .yielded
         monitor.yieldsEnabled = false
-        try await waitUntilQuiet(1.5)
+        try await waitUntilQuiet(1.5, maxWait: 20)
         phase = .thinking
     }
 
     private func noteUserYield() {
         guard monitor.yieldsEnabled else { return }
+        if case .asking = phase { return }
         executor.yield()
         phase = .yielded
         monitor.yieldsEnabled = false
     }
 
-    private func waitUntilQuiet(_ seconds: Double) async throws {
+    private func waitUntilQuiet(_ seconds: Double, maxWait: Double = 4) async throws {
+        let start = Date()
         while true {
             try Task.checkCancellation()
+            // 마우스가 계속 움직이면 조용해지길 기다리다 영영 생각 중에 남는다. 상한 뒤에는 그냥 진행한다.
+            if Date().timeIntervalSince(start) >= maxWait { return }
             let elapsed = Date().timeIntervalSince(monitor.lastInput)
             if elapsed >= seconds { return }
             let slice = min(0.1, seconds - elapsed)

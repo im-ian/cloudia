@@ -6,18 +6,23 @@ final class MockDriver {
     private(set) var pressCount = 0
     private(set) var sendCount = 0
     private var nextIndex = 0
+    private let presentsWindow: Bool
     private let field = NSTextField(string: "")
     private let countLabel = NSTextField(labelWithString: "0")
 
     init(presentsWindow: Bool) {
+        self.presentsWindow = presentsWindow
         let size = NSSize(width: 360, height: 240)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
-            styleMask: [.titled, .closable],
+            styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        window.title = "Cloudia"
+        window.title = "시험"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .visible
+        window.backgroundColor = NSColor(srgbRed: 0.09, green: 0.08, blue: 0.07, alpha: 1)
         window.sharingType = .none
         window.isReleasedWhenClosed = false
         let content = NSView(frame: NSRect(origin: .zero, size: size))
@@ -32,14 +37,27 @@ final class MockDriver {
         send.frame = Self.controlFrame(center: CGPoint(x: 60, y: 114), size: CGSize(width: 80, height: 28))
         field.frame = Self.controlFrame(center: CGPoint(x: 180, y: 74), size: CGSize(width: 200, height: 28))
         countLabel.frame = Self.controlFrame(center: CGPoint(x: 180, y: 150), size: CGSize(width: 80, height: 20))
+        press.bezelStyle = .rounded
+        send.bezelStyle = .rounded
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.placeholderString = "여기"
+        countLabel.textColor = NSColor(srgbRed: 0.95, green: 0.93, blue: 0.9, alpha: 1)
         content.addSubview(press)
         content.addSubview(send)
         content.addSubview(field)
         content.addSubview(countLabel)
         placeWindow()
-        if presentsWindow {
-            window.orderFrontRegardless()
-        }
+    }
+
+    func present() {
+        guard presentsWindow else { return }
+        placeWindow()
+        window.orderFrontRegardless()
+    }
+
+    func dismiss() {
+        window.orderOut(nil)
     }
 
     func resetScript() {

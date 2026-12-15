@@ -15,6 +15,7 @@ final class InputExecutor {
     private let source: CGEventSource?
     private(set) var yielded = false
     private var mouseDown = false
+    private var userCursorDetached = false
     private var savedPointer: CGPoint?
 
     init(postsEvents: Bool, overlay: CursorOverlay) {
@@ -34,6 +35,7 @@ final class InputExecutor {
         guard !yielded else { return }
         yielded = true
         releaseAll()
+        restoreUserCursor()
     }
 
     func releaseAll() {
@@ -47,9 +49,9 @@ final class InputExecutor {
         case .move(let x, let y):
             let point = CGPoint(x: x, y: y)
             try await aim(point, from: origin)
-            rememberPointer()
-            post(.mouseMoved, at: point, button: .left, clickState: 0)
-            try await restorePointer()
+            try await injecting {
+                post(.mouseMoved, at: point, button: .left, clickState: 0)
+            }
         case .click(let x, let y):
             try await click(at: CGPoint(x: x, y: y), from: origin, button: .left, kind: .single)
         case .doubleClick(let x, let y):
@@ -77,65 +79,65 @@ final class InputExecutor {
 
     private func click(at point: CGPoint, from origin: CGPoint, button: CGMouseButton, kind: ClickKind) async throws {
         try await aim(point, from: origin)
-        rememberPointer()
-        post(.mouseMoved, at: point, button: button, clickState: 0)
-        try await pause(0.03)
-        let down: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
-        let up: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
-        let states: [Int64] = kind == .double ? [1, 2] : [1]
-        for state in states {
-            post(down, at: point, button: button, clickState: state)
-            mouseDown = true
-            try await pause(0.04)
-            post(up, at: point, button: button, clickState: state)
-            mouseDown = false
+        try await injecting {
+            post(.mouseMoved, at: point, button: button, clickState: 0)
+            try await pause(0.03)
+            let down: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
+            let up: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+            let states: [Int64] = kind == .double ? [1, 2] : [1]
+            for state in states {
+                post(down, at: point, button: button, clickState: state)
+                mouseDown = true
+                try await pause(0.04)
+                post(up, at: point, button: button, clickState: state)
+                mouseDown = false
+            }
+            switch kind {
+            case .single: overlay.playClick()
+            case .double: overlay.playDoubleClick()
+            case .right: overlay.playRightClick()
+            }
         }
-        switch kind {
-        case .single: overlay.playClick()
-        case .double: overlay.playDoubleClick()
-        case .right: overlay.playRightClick()
-        }
-        try await restorePointer()
     }
 
     private func drag(from start: CGPoint, to end: CGPoint, origin: CGPoint) async throws {
         try await aim(start, from: origin)
-        rememberPointer()
-        post(.mouseMoved, at: start, button: .left, clickState: 0)
-        try await pause(0.03)
-        post(.leftMouseDown, at: start, button: .left, clickState: 1)
-        mouseDown = true
-        let steps = 20
-        for step in 1...steps {
-            let t = Double(step) / Double(steps)
-            let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-            overlay.place(at: point)
-            post(.leftMouseDragged, at: point, button: .left, clickState: 1)
-            try await pause(0.4 / Double(steps))
+        try await injecting {
+            post(.mouseMoved, at: start, button: .left, clickState: 0)
+            try await pause(0.03)
+            post(.leftMouseDown, at: start, button: .left, clickState: 1)
+            mouseDown = true
+            let steps = 20
+            for step in 1...steps {
+                let t = Double(step) / Double(steps)
+                let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+                overlay.place(at: point)
+                post(.leftMouseDragged, at: point, button: .left, clickState: 1)
+                try await pause(0.4 / Double(steps))
+            }
+            post(.leftMouseUp, at: end, button: .left, clickState: 1)
+            mouseDown = false
         }
-        post(.leftMouseUp, at: end, button: .left, clickState: 1)
-        mouseDown = false
-        try await restorePointer()
     }
 
     private func scroll(at point: CGPoint, dx: Double, dy: Double, from origin: CGPoint) async throws {
         try await aim(point, from: origin)
-        rememberPointer()
-        post(.mouseMoved, at: point, button: .left, clickState: 0)
-        if canPost {
-            let event = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: Int32(-dy),
-                wheel2: Int32(-dx),
-                wheel3: 0
-            )
-            event?.location = point
-            stamp(event)
-            event?.post(tap: .cghidEventTap)
+        try await injecting {
+            post(.mouseMoved, at: point, button: .left, clickState: 0)
+            if canPost {
+                let event = CGEvent(
+                    scrollWheelEvent2Source: source,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: Int32(-dy),
+                    wheel2: Int32(-dx),
+                    wheel3: 0
+                )
+                event?.location = point
+                stamp(event)
+                event?.post(tap: .cghidEventTap)
+            }
         }
-        try await restorePointer()
     }
 
     private func type(_ text: String) async throws {
@@ -167,15 +169,34 @@ final class InputExecutor {
         if yielded { throw InputHalt.yielded }
     }
 
-    private func rememberPointer() {
-        savedPointer = CGEvent(source: nil)?.location
+    /// 클릭은 목표 좌표에 넣되, 화면의 시스템 커서는 제자리에 둔다. 이동은 오버레이 커서가 보여 준다.
+    private func injecting(_ work: () async throws -> Void) async throws {
+        detachUserCursor()
+        do {
+            try await work()
+            try await pause(0.06)
+        } catch {
+            restoreUserCursor()
+            throw error
+        }
+        restoreUserCursor()
     }
 
-    private func restorePointer() async throws {
-        try await pause(0.06)
-        guard canPost, let savedPointer else { return }
-        CGWarpMouseCursorPosition(savedPointer)
-        monitor?.ignoreMoves(for: 0.05)
+    private func detachUserCursor() {
+        guard postsEvents, source != nil, !yielded, !userCursorDetached else { return }
+        savedPointer = CGEvent(source: nil)?.location
+        CGAssociateMouseAndMouseCursorPosition(0)
+        userCursorDetached = true
+    }
+
+    func restoreUserCursor() {
+        guard userCursorDetached else { return }
+        if let savedPointer {
+            monitor?.ignoreMoves(for: 0.08)
+            CGWarpMouseCursorPosition(savedPointer)
+        }
+        CGAssociateMouseAndMouseCursorPosition(1)
+        userCursorDetached = false
     }
 
     private func pause(_ seconds: Double) async throws {

@@ -22,7 +22,7 @@ extension Driver {
             return [
                 "grok", "-p",
                 "--model", "grok-4.7",
-                "--reasoning-effort", "xhigh",
+                "--reasoning-effort", "high",
                 "--output-format", "plain",
                 "--no-subagents",
                 "--disable-web-search",
@@ -260,15 +260,13 @@ extension Driver {
     }
 
     private static func exitCode(_ process: Process) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Int32, Error>) in
-            process.terminationHandler = { @Sendable process in
-                cont.resume(returning: process.terminationStatus)
-            }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                cont.resume(throwing: error)
+        try process.run()
+        let box = DriverChildBox(process)
+        // terminationHandler는 런루프가 없는 스레드에서 안 불린다. 프로세스가 끝나도 생각 중에 남는다.
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.process.waitUntilExit()
+                cont.resume(returning: box.process.terminationStatus)
             }
         }
     }

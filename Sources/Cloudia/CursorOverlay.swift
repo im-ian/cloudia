@@ -55,7 +55,7 @@ final class CursorOverlay {
     func move(to spec: CGPoint) async {
         let distance = hypot(spec.x - specPoint.x, spec.y - specPoint.y)
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let duration = reduced ? 0 : min(max(distance / 1800, 0.15), 0.6)
+        let duration = (reduced || distance < 6) ? 0 : min(max(distance / 1000, 0.32), 1.0)
         guard duration > 0, isVisible, presentsWindow else {
             place(spec, animated: false)
             return
@@ -156,18 +156,34 @@ final class CursorOverlay {
         cursorLayer.bounds = CGRect(x: 0, y: 0, width: 140, height: 48)
         cursorLayer.anchorPoint = CGPoint(x: 2 / 140, y: 46 / 48)
         arrowLayer.frame = cursorLayer.bounds
+        arrowLayer.contentsScale = scale
         arrowLayer.path = Self.arrowPath()
-        arrowLayer.fillColor = Self.accent
+        arrowLayer.fillColor = CGColor(gray: 0, alpha: 1)
         arrowLayer.strokeColor = CGColor(gray: 1, alpha: 1)
-        arrowLayer.lineWidth = 2
-        arrowLayer.lineJoin = .round
+        arrowLayer.lineWidth = 1.25
+        arrowLayer.lineJoin = .miter
+        arrowLayer.miterLimit = 8
+        arrowLayer.shadowColor = CGColor(gray: 0, alpha: 1)
+        arrowLayer.shadowOpacity = 0.28
+        arrowLayer.shadowOffset = CGSize(width: 0.4, height: -0.8)
+        arrowLayer.shadowRadius = 0.6
         cursorLayer.addSublayer(arrowLayer)
-        let name = Self.makeText("Cloudia", size: 12)
-        name.frame = CGRect(x: 28, y: 24, width: 70, height: 16)
+        let tag = CALayer()
+        tag.frame = CGRect(x: 22, y: 14, width: 58, height: 16)
+        tag.backgroundColor = CGColor(red: 25 / 255, green: 25 / 255, blue: 27 / 255, alpha: 0.94)
+        tag.cornerRadius = 8
+        tag.shadowColor = CGColor(gray: 0, alpha: 1)
+        tag.shadowOpacity = 0.18
+        tag.shadowOffset = CGSize(width: 0, height: -0.5)
+        tag.shadowRadius = 1
+        cursorLayer.addSublayer(tag)
+        let name = Self.makeText("Cloudia", size: 11)
+        name.foregroundColor = CGColor(red: 240 / 255, green: 240 / 255, blue: 242 / 255, alpha: 1)
+        name.frame = CGRect(x: 26, y: 15, width: 52, height: 14)
         cursorLayer.addSublayer(name)
         typingLayer.string = "입력 중"
         typingLayer.fontSize = 11
-        typingLayer.foregroundColor = CGColor(gray: 1, alpha: 1)
+        typingLayer.foregroundColor = CGColor(red: 240 / 255, green: 240 / 255, blue: 242 / 255, alpha: 1)
         typingLayer.contentsScale = scale
         typingLayer.frame = CGRect(x: 28, y: 8, width: 70, height: 14)
         typingLayer.isHidden = true
@@ -195,8 +211,8 @@ final class CursorOverlay {
         ring.bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
         ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
         ring.fillColor = nil
-        ring.strokeColor = Self.accent
-        ring.lineWidth = 2
+        ring.strokeColor = CGColor(gray: 0, alpha: 0.85)
+        ring.lineWidth = 1.25
         if dashed {
             ring.lineDashPattern = [3, 2]
         }
@@ -254,17 +270,18 @@ final class CursorOverlay {
         return layer
     }
 
-    private static let accent = CGColor(red: 124 / 255, green: 92 / 255, blue: 1, alpha: 1)
+    private static let accent = CGColor(red: 1, green: 138 / 255, blue: 61 / 255, alpha: 1)
 
     private static func arrowPath() -> CGPath {
+        // 끝점은 (2, 46). 맥 포인터와 같이 왼쪽 위로 향한 검정 화살이다.
         let path = CGMutablePath()
         path.move(to: CGPoint(x: 2, y: 46))
-        path.addLine(to: CGPoint(x: 2, y: 22))
-        path.addLine(to: CGPoint(x: 8, y: 30))
-        path.addLine(to: CGPoint(x: 14, y: 12))
-        path.addLine(to: CGPoint(x: 18, y: 15))
-        path.addLine(to: CGPoint(x: 12, y: 32))
-        path.addLine(to: CGPoint(x: 22, y: 32))
+        path.addLine(to: CGPoint(x: 2, y: 29))
+        path.addLine(to: CGPoint(x: 6.4, y: 33.2))
+        path.addLine(to: CGPoint(x: 10.2, y: 24.6))
+        path.addLine(to: CGPoint(x: 12.8, y: 25.8))
+        path.addLine(to: CGPoint(x: 9, y: 34.2))
+        path.addLine(to: CGPoint(x: 15.4, y: 34.2))
         path.closeSubpath()
         return path
     }
