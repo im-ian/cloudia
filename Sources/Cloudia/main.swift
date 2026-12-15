@@ -5,6 +5,8 @@ struct CloudiaMain {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        let panel = BotPanel(model: AppModel())
+        panel.orderFrontRegardless()
         app.run()
     }
 }
