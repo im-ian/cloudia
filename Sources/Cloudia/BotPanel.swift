@@ -330,16 +330,19 @@ struct BotPanelView: View {
             permissionRow(
                 title: "화면 보기",
                 detail: "작업할 화면을 한 장씩 찍어 선택한 AI CLI에 보여 줍니다. 작업이 끝나면 지웁니다.",
+                status: model.screenGranted ? "켜짐" : "꺼짐",
                 pane: .screen
             )
             permissionRow(
                 title: "클릭과 입력",
                 detail: "Cloudia 커서가 대신 누르고 입력합니다. 사용자의 마우스와 Esc도 이 권한으로 알아챕니다.",
+                status: model.accessibilityGranted ? "켜짐" : "꺼짐",
                 pane: .accessibility
             )
             permissionRow(
                 title: "말로 지시하기 (선택)",
                 detail: "버튼을 누르고 있는 동안만 듣습니다. 오디오는 이 Mac을 떠나지 않습니다.",
+                status: model.voiceAvailable ? "선택" : "사용할 수 없음",
                 pane: .microphone
             )
             if !model.notice.isEmpty {
@@ -353,10 +356,10 @@ struct BotPanelView: View {
         .foregroundStyle(.white)
     }
 
-    private func permissionRow(title: String, detail: String, pane: PrivacyPane) -> some View {
+    private func permissionRow(title: String, detail: String, status: String, pane: PrivacyPane) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 12, weight: .semibold))
+                Text("\(title) · \(status)").font(.system(size: 12, weight: .semibold))
                 Text(detail).font(.system(size: 10)).foregroundStyle(.white.opacity(0.72)).lineLimit(2)
             }
             Spacer(minLength: 4)

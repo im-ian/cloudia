@@ -35,13 +35,21 @@ final class CursorOverlay {
         buildCursor()
     }
 
+    var presentsWindow = true
+
+    func place(at spec: CGPoint) {
+        place(spec, animated: false)
+    }
+
     func show(at spec: CGPoint) {
         specPoint = spec
         cursorLayer.opacity = 1
         typingLayer.isHidden = true
         place(spec, animated: false)
         isVisible = true
-        window.orderFrontRegardless()
+        if presentsWindow {
+            window.orderFrontRegardless()
+        }
     }
 
     func move(to spec: CGPoint) async {

@@ -88,6 +88,8 @@ final class AppModel {
     var allowsKey = true
     var hostName: String
     var voiceAvailable: Bool
+    var screenGranted = false
+    var accessibilityGranted = false
 
     private var askContinuation: CheckedContinuation<AskAnswer, Never>?
 
@@ -98,9 +100,10 @@ final class AppModel {
         let storedAnchor = defaults.string(forKey: "panelAnchor") ?? PanelAnchor.topCenter.rawValue
         anchor = PanelAnchor(rawValue: storedAnchor) ?? .topCenter
         showsIntro = !defaults.bool(forKey: "didShowIntro")
-        let host = Self.host()
-        hostName = host.name
-        voiceAvailable = host.voice
+        let voice = Permissions.voiceAvailability()
+        hostName = voice.hostName
+        voiceAvailable = voice.enabled
+        refreshPermissions()
     }
 
     var canStart: Bool {
@@ -156,6 +159,12 @@ final class AppModel {
     func expand() {
         expanded = true
         allowsKey = true
+        refreshPermissions()
+    }
+
+    func refreshPermissions() {
+        screenGranted = Permissions.screenGranted()
+        accessibilityGranted = Permissions.accessibilityGranted()
     }
 
     func dismissIntro() {
@@ -212,16 +221,18 @@ final class AppModel {
     }
 
     func openSettings(_ pane: PrivacyPane) {
-        let root = "x-apple.systempreferences:com.apple.preference.security"
-        let specific = URL(string: root + "?" + pane.rawValue)
-        let fallback = URL(string: root)
-        if let specific, NSWorkspace.shared.open(specific) {
-            return
+        switch pane {
+        case .screen:
+            Permissions.requestScreen()
+        case .accessibility:
+            Permissions.requestAccessibility()
+        case .microphone, .speech:
+            break
         }
-        if let fallback {
-            NSWorkspace.shared.open(fallback)
+        if !Permissions.open(pane) {
+            notice = "\(pane.title) 항목을 켜 주세요."
         }
-        notice = "\(pane.title) 항목을 켜 주세요."
+        refreshPermissions()
     }
 
     private var inputExtra: Double {
@@ -235,23 +246,5 @@ final class AppModel {
         let continuation = askContinuation
         askContinuation = nil
         continuation?.resume(returning: answer)
-    }
-
-    private static func host() -> (name: String, voice: Bool) {
-        guard let id = ProcessInfo.processInfo.environment["__CFBundleIdentifier"], !id.isEmpty else {
-            return ("터미널 앱", false)
-        }
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-            return (id, false)
-        }
-        var name = FileManager.default.displayName(atPath: url.path)
-        if name.hasSuffix(".app") {
-            name = String(name.dropLast(4))
-        }
-        let bundle = Bundle(url: url)
-        let microphone = bundle?.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String
-        let speech = bundle?.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") as? String
-        let voice = !(microphone ?? "").isEmpty && !(speech ?? "").isEmpty
-        return (name, voice)
     }
 }
